@@ -3,14 +3,19 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
+from transformers import AutoConfig
 from transformers.configuration_utils import PretrainedConfig
+from vllm.transformers_utils.configs.AXK1 import AXK1Config
 
+from vllm_omni.model_executor.models.raon import raon as raon_module
 from vllm_omni.model_executor.models.raon.raon import (
     AudioDecodeState,
     RaonModel,
@@ -19,7 +24,10 @@ from vllm_omni.model_executor.models.raon.raon import (
     _StepContext,
     build_audio_input_placeholder_ids,
     flatten_audio_embeddings,
+    get_raon_text_architecture,
+    resolve_raon_accept_hidden_layer,
     scatter_audio_input_embeddings,
+    validate_raon_axk1_interfaces,
 )
 from vllm_omni.model_executor.models.raon.raon_adaptors import EmbeddingAdaptorOutput
 from vllm_omni.model_executor.models.raon.raon_audio_encoder import (
@@ -317,6 +325,153 @@ class TestResolveAudioInputTokenId:
 
 
 class TestRaonConfigConstruction:
+    def test_direct_construction_does_not_mutate_caller_rope_config(self):
+        rope_scaling = {
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "factor": 32,
+            "mscale": 1.0,
+            "mscale_all_dim": 1.0,
+            "original_max_position_embeddings": 4096,
+            "type": "yarn",
+        }
+        config_dict = {
+            "rope_scaling": {**rope_scaling, "rope_type": "yarn"},
+            "text_model_config": {
+                "model_type": "AXK1",
+                "max_position_embeddings": 131072,
+                "rope_scaling": rope_scaling,
+            },
+        }
+        expected_config = deepcopy(config_dict)
+        serialized_config = json.dumps(config_dict, sort_keys=True)
+
+        config = RaonConfig(**config_dict)
+
+        assert config_dict == expected_config
+        assert json.dumps(config_dict, sort_keys=True) == serialized_config
+        assert config.text_model_config.rope_parameters["rope_type"] == "yarn"
+
+    def test_auto_config_from_pretrained_ignores_duplicate_outer_rope_scaling(self, tmp_path):
+        rope_scaling = {
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "factor": 32,
+            "mscale": 1.0,
+            "mscale_all_dim": 1.0,
+            "original_max_position_embeddings": 4096,
+            "type": "yarn",
+        }
+        config_dict = {
+            "architectures": ["RaonModel"],
+            "model_type": "raon",
+            "checkpoint_format_marker": "preserved",
+            "rope_scaling": {**rope_scaling, "rope_type": "yarn"},
+            "text_model_config": {
+                "architectures": ["AXK1ForCausalLM"],
+                "model_type": "AXK1",
+                "max_position_embeddings": 131072,
+                "rope_scaling": rope_scaling,
+            },
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config_dict))
+
+        config = AutoConfig.from_pretrained(tmp_path, trust_remote_code=True)
+
+        assert isinstance(config, RaonConfig)
+        assert config.architectures == ["RaonModel"]
+        assert config.checkpoint_format_marker == "preserved"
+        assert not hasattr(config, "rope_scaling")
+        assert not hasattr(config, "rope_parameters")
+        assert not hasattr(config, "max_position_embeddings")
+        assert isinstance(config.text_model_config, AXK1Config)
+        assert config.text_model_config.max_position_embeddings == 131072
+        assert config.text_model_config.rope_parameters["rope_type"] == "yarn"
+        assert config.text_model_config.rope_parameters["factor"] == 32
+        assert config.text_model_config.rope_parameters["original_max_position_embeddings"] == 4096
+
+    def test_from_pretrained_ignores_duplicate_outer_rope_scaling(self, tmp_path):
+        rope_scaling = {
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "factor": 32,
+            "mscale": 1.0,
+            "mscale_all_dim": 1.0,
+            "original_max_position_embeddings": 4096,
+            "type": "yarn",
+        }
+        config_dict = {
+            "architectures": ["RaonModel"],
+            "model_type": "raon",
+            "checkpoint_format_marker": "preserved",
+            "rope_scaling": {**rope_scaling, "rope_type": "yarn"},
+            "text_model_config": {
+                "architectures": ["AXK1ForCausalLM"],
+                "model_type": "AXK1",
+                "max_position_embeddings": 131072,
+                "rope_scaling": rope_scaling,
+            },
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config_dict))
+
+        config = RaonConfig.from_pretrained(tmp_path, trust_remote_code=True)
+
+        assert config.architectures == ["RaonModel"]
+        assert config.checkpoint_format_marker == "preserved"
+        assert not hasattr(config, "rope_scaling")
+        assert not hasattr(config, "rope_parameters")
+        assert not hasattr(config, "max_position_embeddings")
+        assert isinstance(config.text_model_config, AXK1Config)
+        assert config.text_model_config.max_position_embeddings == 131072
+        assert config.text_model_config.rope_parameters["rope_type"] == "yarn"
+        assert config.text_model_config.rope_parameters["factor"] == 32
+        assert config.text_model_config.rope_parameters["original_max_position_embeddings"] == 4096
+
+    def test_axk1_text_model_config_from_dict(self):
+        cfg = RaonConfig(
+            text_model_config={
+                "model_type": "AXK1",
+                "architectures": ["AXK1ForCausalLM"],
+                "vocab_size": 163847,
+                "hidden_size": 2048,
+                "intermediate_size": 5120,
+                "moe_intermediate_size": 512,
+                "num_hidden_layers": 48,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 32,
+                "n_shared_experts": 1,
+                "n_routed_experts": 128,
+                "num_experts_per_tok": 8,
+                "first_k_dense_replace": 1,
+                "q_lora_rank": 384,
+                "kv_lora_rank": 128,
+                "qk_nope_head_dim": 128,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 128,
+                "topk_method": "noaux_tc",
+                "scoring_func": "sigmoid",
+                "rope_scaling": {
+                    "type": "yarn",
+                    "factor": 32.0,
+                    "original_max_position_embeddings": 4096,
+                },
+            }
+        )
+
+        assert isinstance(cfg.text_model_config, AXK1Config)
+        assert cfg.text_model_config.architectures == ["AXK1ForCausalLM"]
+        assert cfg.text_model_config.vocab_size == 163847
+        assert cfg.text_model_config.hidden_size == 2048
+        assert cfg.text_model_config.intermediate_size == 5120
+        assert cfg.text_model_config.moe_intermediate_size == 512
+        assert cfg.text_model_config.num_hidden_layers == 48
+        assert cfg.text_model_config.num_attention_heads == 32
+        assert cfg.text_model_config.num_key_value_heads == 32
+        assert cfg.text_model_config.n_routed_experts == 128
+        assert cfg.text_model_config.q_lora_rank == 384
+        assert cfg.text_model_config.topk_method == "noaux_tc"
+        assert cfg.text_model_config.scoring_func == "sigmoid"
+
     def test_default_construction(self):
         cfg = RaonConfig()
         assert cfg.model_type == "raon"
@@ -530,6 +685,277 @@ class TestStreamingMimiDecoderOutputDataclasses:
 # ===================================================================
 # Audio codec: decoder construction
 # ===================================================================
+
+
+def _make_raon_interface_config(**overrides):
+    config = SimpleNamespace(
+        text_model_config=SimpleNamespace(
+            model_type="AXK1",
+            hidden_size=2048,
+            num_hidden_layers=48,
+        ),
+        talker_config=SimpleNamespace(
+            model_type="qwen3",
+            hidden_size=3072,
+            intermediate_size=8192,
+        ),
+        input_adaptor_config=SimpleNamespace(output_size=2048),
+        output_adaptor_config=SimpleNamespace(output_size=2048),
+        speaker_encoder_config=SimpleNamespace(output_size=2048),
+        thinker_to_talker_projection_mode="mlp",
+        thinker_to_talker_intermediate_size=6144,
+        accept_hidden_layer=-1,
+    )
+    for field, value in overrides.items():
+        owner = config
+        parts = field.split(".")
+        for part in parts[:-1]:
+            owner = getattr(owner, part)
+        setattr(owner, parts[-1], value)
+    return config
+
+
+class TestRaonBackboneIntegrationContract:
+    @pytest.mark.parametrize(
+        ("model_type", "architecture"),
+        [
+            ("qwen3", "Qwen3ForCausalLM"),
+            ("AXK1", "AXK1ForCausalLM"),
+        ],
+    )
+    def test_derives_architecture_from_nested_text_config(self, model_type, architecture):
+        text_config = SimpleNamespace(model_type=model_type)
+
+        assert get_raon_text_architecture(text_config) == architecture
+
+    def test_rejects_unknown_nested_text_architecture(self):
+        with pytest.raises(
+            ValueError,
+            match=r"text_model_config\.model_type.*unknown.*qwen3.*AXK1",
+        ):
+            get_raon_text_architecture(SimpleNamespace(model_type="unknown"))
+
+    def test_axk1_interfaces_allow_projection_between_different_hidden_sizes(self):
+        config = _make_raon_interface_config()
+
+        validate_raon_axk1_interfaces(config)
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("input_adaptor_config.output_size", 1024),
+            ("output_adaptor_config.output_size", 1024),
+            ("speaker_encoder_config.output_size", 1024),
+        ],
+    )
+    def test_axk1_interfaces_reject_thinker_facing_hidden_mismatch(self, field, value):
+        config = _make_raon_interface_config(**{field: value})
+
+        with pytest.raises(
+            ValueError,
+            match=rf"{field}={value!r}.*text_model_config\.hidden_size=2048",
+        ):
+            validate_raon_axk1_interfaces(config)
+
+    def test_axk1_interfaces_allow_missing_speaker_encoder(self):
+        config = _make_raon_interface_config(speaker_encoder_config=None)
+
+        validate_raon_axk1_interfaces(config)
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("thinker_to_talker_projection_mode", "identity"),
+            ("thinker_to_talker_intermediate_size", 0),
+            ("talker_config.hidden_size", 0),
+        ],
+    )
+    def test_axk1_interfaces_reject_invalid_projection_contract(self, field, value):
+        config = _make_raon_interface_config(**{field: value})
+
+        with pytest.raises(ValueError, match=rf"{field}={value!r}"):
+            validate_raon_axk1_interfaces(config)
+
+    def test_qwen3_interfaces_remain_unchanged(self):
+        config = _make_raon_interface_config(
+            **{
+                "text_model_config.model_type": "qwen3",
+                "input_adaptor_config.output_size": 1,
+            }
+        )
+
+        validate_raon_axk1_interfaces(config)
+
+    @pytest.mark.parametrize(
+        ("configured_layer", "expected_layer"),
+        [
+            (-48, 0),
+            (-1, 47),
+            (0, 0),
+            (47, 47),
+        ],
+    )
+    def test_resolves_accept_hidden_layer_within_bounds(self, configured_layer, expected_layer):
+        config = _make_raon_interface_config(accept_hidden_layer=configured_layer)
+
+        assert resolve_raon_accept_hidden_layer(config) == expected_layer
+
+    @pytest.mark.parametrize("configured_layer", [-49, 48])
+    def test_rejects_accept_hidden_layer_out_of_bounds(self, configured_layer):
+        config = _make_raon_interface_config(accept_hidden_layer=configured_layer)
+
+        with pytest.raises(
+            ValueError,
+            match=(
+                rf"accept_hidden_layer={configured_layer!r}.*"
+                r"text_model_config\.num_hidden_layers=48.*valid range"
+            ),
+        ):
+            resolve_raon_accept_hidden_layer(config)
+
+    def test_model_constructs_thinker_through_backbone_factory(self, monkeypatch):
+        class FakeBackbone(nn.Module):
+            def __init__(self, *, with_embed_tokens=False):
+                super().__init__()
+                self.layers = nn.ModuleList([nn.Identity()])
+                if with_embed_tokens:
+                    self.embed_tokens = nn.Identity()
+
+            def make_empty_intermediate_tensors(self):
+                return None
+
+        class FakeVllmConfig:
+            def __init__(self, hf_config):
+                self.model_config = SimpleNamespace(hf_config=hf_config, dtype=torch.bfloat16)
+                self.quant_config = None
+                self.derived_configs = []
+
+            def with_hf_config(self, hf_config, architectures):
+                derived = SimpleNamespace(
+                    model_config=SimpleNamespace(hf_config=hf_config),
+                    quant_config=None,
+                )
+                self.derived_configs.append((hf_config, architectures, derived))
+                return derived
+
+        adaptor_config = SimpleNamespace(
+            input_size=8,
+            output_size=16,
+            output_time_scale=1.0,
+            num_layers=1,
+            hidden_size=None,
+            decoder_config=None,
+            use_post_norm=False,
+            norm_eps=1e-6,
+        )
+        config = SimpleNamespace(
+            text_model_config=SimpleNamespace(
+                model_type="AXK1",
+                hidden_size=16,
+                vocab_size=32,
+                num_hidden_layers=1,
+                rms_norm_eps=1e-6,
+            ),
+            talker_config=SimpleNamespace(
+                model_type="qwen3",
+                hidden_size=12,
+                intermediate_size=24,
+            ),
+            code_predictor_config=SimpleNamespace(num_code_groups=2, hidden_size=10),
+            audio_encoder_config=SimpleNamespace(),
+            audio_tokenizer_config=SimpleNamespace(
+                codebook_size=8,
+                sampling_rate=24000,
+                _frame_rate=12.5,
+            ),
+            input_adaptor_config=adaptor_config,
+            output_adaptor_config=SimpleNamespace(**{**adaptor_config.__dict__, "output_size": 16}),
+            speaker_encoder_config=None,
+            audio_output_token_id=30,
+            audio_input_token_id=31,
+            accept_hidden_layer=-1,
+            thinker_to_talker_projection_mode="mlp",
+            thinker_to_talker_intermediate_size=20,
+            thinker_to_talker_pre_norm=True,
+            proj_code_bias=False,
+            speaker_embedding_to_code_predictor=False,
+        )
+        vllm_config = FakeVllmConfig(config)
+        factory_calls = []
+
+        def fake_build_raon_text_model(**kwargs):
+            model = FakeBackbone()
+            factory_calls.append((kwargs, model))
+            return model
+
+        monkeypatch.setattr(raon_module, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False))
+        monkeypatch.setattr(raon_module, "RepetitionAwareSampler", lambda: object())
+        monkeypatch.setattr(
+            raon_module,
+            "build_raon_text_model",
+            fake_build_raon_text_model,
+        )
+        monkeypatch.setattr(
+            raon_module,
+            "Qwen3Model",
+            lambda **kwargs: FakeBackbone(with_embed_tokens=True),
+        )
+        monkeypatch.setattr(raon_module.nn, "Linear", lambda *args, **kwargs: FakeBackbone())
+        monkeypatch.setattr(raon_module, "ThinkerToTalkerProjection", lambda **kwargs: FakeBackbone())
+        monkeypatch.setattr(
+            raon_module,
+            "Qwen3OmniAuTWrapper",
+            SimpleNamespace(from_config=lambda **kwargs: FakeBackbone()),
+        )
+        monkeypatch.setattr(
+            raon_module,
+            "StreamingMimiModel",
+            SimpleNamespace(_from_config=lambda *args, **kwargs: FakeBackbone()),
+        )
+        monkeypatch.setattr(raon_module, "EmbeddingAdaptor", lambda **kwargs: FakeBackbone())
+        monkeypatch.setattr(raon_module, "RaonCodePredictor", lambda **kwargs: FakeBackbone())
+        monkeypatch.setattr(RaonModel, "set_custom_preprocess", lambda *args, **kwargs: None, raising=False)
+        monkeypatch.setattr(RaonModel, "_register_thinker_hook", lambda self: None)
+        monkeypatch.setattr(RaonModel, "_init_speaker", lambda self: None)
+        monkeypatch.setattr(RaonModel, "_resolve_tokenizer_ids", lambda self: None)
+
+        model = RaonModel(vllm_config=vllm_config, prefix="outer")
+
+        assert model.text_model is factory_calls[0][1]
+        assert factory_calls[0][0] == {
+            "vllm_config": vllm_config.derived_configs[0][2],
+            "prefix": "outer.text_model",
+        }
+        assert [call[0] for call in factory_calls] == [
+            {
+                "vllm_config": vllm_config.derived_configs[0][2],
+                "prefix": "outer.text_model",
+            }
+        ]
+        assert vllm_config.derived_configs[0][1] == ["AXK1ForCausalLM"]
+        assert vllm_config.derived_configs[1][1] == ["Qwen3ForCausalLM"]
+
+    def test_thinker_hidden_hook_uses_wrapper_layer_surface(self):
+        class FakeLayer(nn.Module):
+            def forward(self, hidden_states):
+                return hidden_states + 1, hidden_states + 2
+
+        class FakeWrapper(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([FakeLayer()])
+
+        model = object.__new__(RaonModel)
+        nn.Module.__init__(model)
+        model.text_model = FakeWrapper()
+        model.accept_hidden_layer = 0
+        model._captured_thinker_hidden = None
+        model._register_thinker_hook()
+
+        hidden_states = torch.ones((2, 3))
+        model.text_model.layers[0](hidden_states)
+
+        assert torch.equal(model._captured_thinker_hidden, hidden_states * 2 + 3)
 
 
 class TestStreamingMimiDecoderConstruction:

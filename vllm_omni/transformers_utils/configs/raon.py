@@ -15,6 +15,7 @@ from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoderConfig,
 )
 from vllm.logger import init_logger
+from vllm.transformers_utils.configs.AXK1 import AXK1Config
 
 # DEPRECATED: hardcoded audio-token fallbacks for configs that omit these
 # fields. New callers should resolve live tokenizer IDs instead of silently
@@ -254,8 +255,9 @@ def coerce_speaker_encoder_config(
     return None
 
 
-# Sub-config classes defined locally (not registered in HF CONFIG_MAPPING).
+# Sub-config classes not registered in HF CONFIG_MAPPING.
 _RAON_SUBCONFIG_CLASSES: tuple[type[PretrainedConfig], ...] = (
+    AXK1Config,
     EmbeddingAdaptorConfig,
     SpeakerEncoderConfig,
 )
@@ -320,6 +322,35 @@ def _build_audio_encoder_config(
     raise TypeError(f"Unsupported audio_encoder_config type: {type(config)}")
 
 
+def _normalize_duplicate_axk1_rope_scaling(
+    text_model_config: PretrainedConfig | dict[str, Any] | None,
+    config_kwargs: dict[str, Any],
+) -> PretrainedConfig | dict[str, Any] | None:
+    outer_rope_scaling = config_kwargs.get("rope_scaling")
+    if (
+        config_kwargs.get("max_position_embeddings") is None
+        and isinstance(text_model_config, dict)
+        and text_model_config.get("model_type") == AXK1Config.model_type
+        and isinstance(outer_rope_scaling, dict)
+        and isinstance(text_model_config.get("rope_scaling"), dict)
+    ):
+        nested_rope_scaling = text_model_config["rope_scaling"]
+        outer_rope_type = outer_rope_scaling.get("rope_type", outer_rope_scaling.get("type"))
+        nested_rope_type = nested_rope_scaling.get("rope_type", nested_rope_scaling.get("type"))
+        outer_rope_values = {key: value for key, value in outer_rope_scaling.items() if key != "rope_type"}
+        nested_rope_values = {key: value for key, value in nested_rope_scaling.items() if key != "rope_type"}
+        if outer_rope_type == nested_rope_type and outer_rope_values == nested_rope_values:
+            config_kwargs.pop("rope_scaling")
+            text_model_config = dict(text_model_config)
+            text_model_config["rope_scaling"] = dict(nested_rope_scaling)
+            explicit_rope_parameters = text_model_config.get("rope_parameters")
+            if isinstance(explicit_rope_parameters, dict):
+                text_model_config["rope_parameters"] = dict(explicit_rope_parameters)
+            else:
+                text_model_config.setdefault("rope_parameters", dict(nested_rope_scaling))
+    return text_model_config
+
+
 class RaonConfig(PretrainedConfig):
     model_type = "raon"
     has_no_defaults_at_init = True
@@ -366,6 +397,7 @@ class RaonConfig(PretrainedConfig):
         speaker_embedding_to_code_predictor: bool | None = None,
         **kwargs: Any,
     ) -> None:
+        text_model_config = _normalize_duplicate_axk1_rope_scaling(text_model_config, kwargs)
         self.text_model_config = _build_subconfig(
             text_model_config,
             default_model_type="qwen3",

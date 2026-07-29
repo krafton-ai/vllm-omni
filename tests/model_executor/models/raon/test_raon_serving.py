@@ -598,11 +598,13 @@ class _StubHfConfig:
         audio_end_token_id: int | None = 151670,
         im_start_token_id: int | None = None,
         audio_start_token_id: int | None = None,
+        text_eos_token_id: int | None = None,
     ) -> None:
         self.im_end_token_id = im_end_token_id
         self.audio_end_token_id = audio_end_token_id
         self.im_start_token_id = im_start_token_id
         self.audio_start_token_id = audio_start_token_id
+        self.text_model_config = SimpleNamespace(eos_token_id=text_eos_token_id)
 
 
 class _StubModelConfig:
@@ -633,6 +635,16 @@ def _make_hooks(
         audio_end_token_id=audio_end_token_id,
     )
     return RaonServingHooks(_StubModelConfig(hf))
+
+
+def test_get_raon_serving_hooks_caches_instance():
+    serving = SimpleNamespace(model_config=_StubModelConfig(_StubHfConfig()))
+
+    first = _su._get_raon_serving_hooks(serving)
+    second = _su._get_raon_serving_hooks(serving)
+
+    assert first is second
+    assert serving._raon_hooks is first
 
 
 # ===================================================================
@@ -770,6 +782,43 @@ class TestBuildTtsPrompt:
         hooks = _make_hooks()
         result = await hooks.build_tts_prompt("Test text", engine_client=_FakeEngineClient())
         assert "Test text" in result
+
+    @pytest.mark.asyncio
+    async def test_live_tokenizer_refreshes_audio_stop_ids(self):
+        class _LiveStopTokenizer(_StubServingTokenizer):
+            unk_token_id = 0
+
+            def convert_tokens_to_ids(self, token):
+                return {
+                    IM_END.text: 163704,
+                    AUDIO_END.text: 163841,
+                }.get(token, self.unk_token_id)
+
+        class _FakeEngineClient:
+            async def get_tokenizer(self):
+                return _LiveStopTokenizer()
+
+        hooks = _make_hooks()
+        await hooks.build_tts_prompt("Test text", engine_client=_FakeEngineClient())
+
+        assert hooks._audio_stop_token_ids == [163704, 163841]
+
+    @pytest.mark.asyncio
+    async def test_partial_live_tokenizer_preserves_config_fallback(self):
+        class _PartialStopTokenizer(_StubServingTokenizer):
+            unk_token_id = 0
+
+            def convert_tokens_to_ids(self, token):
+                return {IM_END.text: 300}.get(token, self.unk_token_id)
+
+        class _FakeEngineClient:
+            async def get_tokenizer(self):
+                return _PartialStopTokenizer()
+
+        hooks = _make_hooks(im_end_token_id=100, audio_end_token_id=200)
+        await hooks.build_tts_prompt("Test text", engine_client=_FakeEngineClient())
+
+        assert hooks._audio_stop_token_ids == [300, 200]
 
     @pytest.mark.asyncio
     async def test_fallback_template_when_no_engine_client(self):
@@ -936,14 +985,16 @@ class TestStopTokenIdResolution:
         assert 100 in hooks._audio_stop_token_ids
         assert 200 in hooks._audio_stop_token_ids
 
-    def test_im_end_derived_from_im_start_plus_one(self):
+    def test_nested_text_eos_used_instead_of_im_start_arithmetic(self):
         hf = _StubHfConfig(
             im_end_token_id=None,
             audio_end_token_id=200,
-            im_start_token_id=99,
+            im_start_token_id=163702,
+            text_eos_token_id=163704,
         )
         hooks = RaonServingHooks(_StubModelConfig(hf))
-        assert 100 in hooks._audio_stop_token_ids
+        assert 163704 in hooks._audio_stop_token_ids
+        assert 163703 not in hooks._audio_stop_token_ids
 
     def test_audio_end_derived_from_audio_start_plus_one(self):
         hf = _StubHfConfig(

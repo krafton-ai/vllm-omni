@@ -42,6 +42,54 @@ python end2end.py --query-type tts_icl --ref-audio /path/to/reference.wav
 
 Generated audio files are saved to `output_audio/` by default.
 
+## Local A.X-K2-Raon-Speech-21B-A3B
+
+The dedicated
+`examples/offline_inference/raon/raon_axk1_local.yaml` profile is intended for
+one RTX PRO 6000 Blackwell Server Edition with 96 GB of VRAM. It runs
+synchronously with tensor parallelism 1, one request per batch, 4096-token
+model and batched-token limits, and stage GPU memory utilizations of 0.77 and
+0.15 (0.92 total). Close other GPU workloads before launch; the utilization
+settings reserve capacity but do not guarantee that every driver/runtime
+combination has identical headroom.
+
+With vLLM 0.20, this checkpoint requires `VLLM_MLA_DISABLE=1` because its
+`kv_lora_rank=128` produces a 192-wide KV-cache head that the upstream MLA
+backend does not support. Disabling MLA selects the native AXK1 attention
+fallback. The sanity script below sets this variable automatically.
+
+From the repository root, with the local checkpoint in the sibling directory
+`../A.X-K2-Raon-Speech-21B-A3B`:
+
+```bash
+MODEL="$(realpath ../A.X-K2-Raon-Speech-21B-A3B)"
+export VLLM_MLA_DISABLE=1
+
+python examples/offline_inference/raon/end2end.py \
+    --model "$MODEL" \
+    --query-type tts \
+    --batch-size 1 \
+    --stage-configs-path examples/offline_inference/raon/raon_axk1_local.yaml \
+    --output-dir output_audio/raon_axk1_local
+```
+
+Run the single-prompt sanity check from the repository root:
+
+```bash
+examples/offline_inference/raon/sanity_axk1_local.sh
+```
+
+The script removes and recreates `output_audio/raon_axk1_local_sanity`, runs
+one basic TTS request, and verifies that the resulting WAV is nontrivial mono
+16-bit PCM at 24000 Hz. Pass a different checkpoint as the first argument or
+set `RAON_MODEL_PATH`:
+
+```bash
+examples/offline_inference/raon/sanity_axk1_local.sh /absolute/path/to/checkpoint
+RAON_MODEL_PATH=/absolute/path/to/checkpoint \
+    examples/offline_inference/raon/sanity_axk1_local.sh
+```
+
 ## Task Usage
 
 ### TTS (Basic)

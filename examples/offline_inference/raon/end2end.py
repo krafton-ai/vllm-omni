@@ -158,7 +158,7 @@ def _build_inputs(args) -> tuple[str, list]:
     else:
         raise ValueError(f"Unknown query type: {args.query_type}")
 
-    model_name = query_result.model_name
+    model_name = args.model
 
     if args.txt_prompts:
         with open(args.txt_prompts) as f:
@@ -256,6 +256,12 @@ async def main_streaming(args):
 
 def parse_args():
     parser = FlexibleArgumentParser(description="Demo on using vLLM Omni for offline inference with Raon-Speech")
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=MODEL,
+        help=f"Model name or local path (default: {MODEL}).",
+    )
     parser.add_argument(
         "--query-type",
         "-q",
