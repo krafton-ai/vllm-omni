@@ -74,6 +74,11 @@ from vllm_omni.model_executor.models.raon.raon_audio_encoder import (
     compute_samples_per_frame,
 )
 from vllm_omni.model_executor.models.raon.raon_audio_tokenizer import StreamingMimiModel
+from vllm_omni.model_executor.models.raon.raon_axk1 import (
+    build_raon_text_model,
+    get_raon_text_architecture,
+    validate_raon_axk1_interfaces,
+)
 from vllm_omni.model_executor.models.raon.raon_code_predictor import (
     RaonCodePredictor,
     RepetitionAwareSampler,
@@ -139,6 +144,20 @@ LEGACY_AUDIO_PLACEHOLDER_TOKEN_IDS = [
     LEGACY_AUDIO_PAD_TOKEN_ID,
     AUDIO_END.id,
 ]
+
+
+def resolve_raon_accept_hidden_layer(config: Any) -> int:
+    text_config = config.text_model_config
+    num_hidden_layers = int(text_config.num_hidden_layers)
+    configured_layer = int(getattr(config, "accept_hidden_layer", -1))
+    resolved_layer = configured_layer if configured_layer >= 0 else num_hidden_layers + configured_layer
+    if not 0 <= resolved_layer < num_hidden_layers:
+        raise ValueError(
+            f"accept_hidden_layer={configured_layer!r} is out of bounds for "
+            f"text_model_config.num_hidden_layers={num_hidden_layers!r}; "
+            f"valid range is {-num_hidden_layers}..{num_hidden_layers - 1}."
+        )
+    return resolved_layer
 
 
 def build_audio_input_placeholder_ids(
@@ -759,6 +778,8 @@ class RaonModel(
         input_adaptor_config = self.config.input_adaptor_config
         output_adaptor_config = self.config.output_adaptor_config
 
+        validate_raon_axk1_interfaces(self.config)
+
         self.model_stage = "stage0"
         self.have_multimodal_outputs = True
         self.has_preprocess = True
@@ -776,7 +797,7 @@ class RaonModel(
         self.codebook_size = int(audio_tokenizer_config.codebook_size)
         self.sampling_rate = int(audio_tokenizer_config.sampling_rate)
         self.num_code_groups = int(code_predictor_config.num_code_groups)
-        self.accept_hidden_layer = self.config.accept_hidden_layer_resolved()
+        self.accept_hidden_layer = resolve_raon_accept_hidden_layer(self.config)
         self.lm_head_layer_index = self.accept_hidden_layer
         self.audio_lm_head_vocab_size = self.codebook_size + 1
         self.frame_rate = get_mimi_frame_rate(audio_tokenizer_config)
@@ -796,7 +817,8 @@ class RaonModel(
         if float(input_adaptor_config.output_time_scale) != 1.0:
             raise NotImplementedError("Only `output_time_scale == 1` is supported.")
 
-        text_vllm_config = vllm_config.with_hf_config(text_config, architectures=["Qwen3ForCausalLM"])
+        text_architecture = get_raon_text_architecture(text_config)
+        text_vllm_config = vllm_config.with_hf_config(text_config, architectures=[text_architecture])
         talker_vllm_config = vllm_config.with_hf_config(talker_config, architectures=["Qwen3ForCausalLM"])
         # Disable AWQ quantization on BF16 talker (fused layer name mismatch).
         if talker_vllm_config.quant_config is not None:
@@ -821,7 +843,10 @@ class RaonModel(
         def _prefixed(name: str) -> str:
             return f"{prefix}.{name}" if prefix else name
 
-        self.text_model = Qwen3Model(vllm_config=text_vllm_config, prefix=_prefixed("text_model"))
+        self.text_model = build_raon_text_model(
+            vllm_config=text_vllm_config,
+            prefix=_prefixed("text_model"),
+        )
         self.talker = Qwen3Model(vllm_config=talker_vllm_config, prefix=_prefixed("talker"))
         # The talker runs inside the main compiled RaonModel graph; compiling it
         # as a separate sub-model causes a KeyError on its KV-cache layer index

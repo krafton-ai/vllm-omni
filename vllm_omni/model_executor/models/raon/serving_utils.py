@@ -298,7 +298,64 @@ class RaonServingHooks:
         self._model_config = model_config
         self._hf_config = getattr(model_config, "hf_config", None)
 
-        self._audio_stop_token_ids: list[int] = [IM_END.id, AUDIO_END.id]
+        self._config_stop_token_ids = self._resolve_config_stop_token_id_pair()
+        self._audio_stop_token_ids = list(
+            dict.fromkeys(token_id for token_id in self._config_stop_token_ids if token_id is not None)
+        )
+
+    @staticmethod
+    def _valid_token_id(value: Any) -> int | None:
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+        return None
+
+    @staticmethod
+    def _config_value(config: Any, field: str) -> Any:
+        if isinstance(config, dict):
+            return config.get(field)
+        return getattr(config, field, None)
+
+    def _resolve_config_stop_token_id_pair(
+        self,
+    ) -> tuple[int | None, int | None]:
+        if self._hf_config is None:
+            return None, None
+
+        im_end = self._valid_token_id(getattr(self._hf_config, "im_end_token_id", None))
+        if im_end is None:
+            for field in ("text_model_config", "text_config"):
+                text_config = getattr(self._hf_config, field, None)
+                im_end = self._valid_token_id(self._config_value(text_config, "eos_token_id"))
+                if im_end is not None:
+                    break
+
+        audio_end = self._valid_token_id(getattr(self._hf_config, "audio_end_token_id", None))
+        if audio_end is None:
+            audio_start = self._valid_token_id(getattr(self._hf_config, "audio_start_token_id", None))
+            if audio_start is not None:
+                audio_end = audio_start + 1
+
+        return im_end, audio_end
+
+    def _refresh_stop_token_ids(self, tokenizer: Any) -> None:
+        resolved = []
+        unk_token_id = getattr(tokenizer, "unk_token_id", None)
+        for token, fallback_token_id in zip(
+            (IM_END, AUDIO_END),
+            self._config_stop_token_ids,
+            strict=True,
+        ):
+            token_id = None
+            try:
+                token_id = tokenizer.convert_tokens_to_ids(token.text)
+            except Exception:
+                pass
+            token_id = self._valid_token_id(token_id)
+            if token_id is None or token_id == unk_token_id:
+                token_id = fallback_token_id
+            if token_id is not None:
+                resolved.append(token_id)
+        self._audio_stop_token_ids = list(dict.fromkeys(resolved))
 
     def get_default_chat_modalities(self) -> list[str]:
         return ["text"]
@@ -445,6 +502,8 @@ class RaonServingHooks:
                 tokenizer = await engine_client.get_tokenizer()
             except Exception:
                 pass
+        if tokenizer is not None:
+            self._refresh_stop_token_ids(tokenizer)
 
         builder = RaonChatTemplateBuilder(tokenizer=tokenizer or _NullTokenizer())
         result = builder.build_prompt(
@@ -721,7 +780,9 @@ def _get_raon_serving_hooks(serving: Any) -> RaonServingHooks:
     hooks = getattr(serving, "_raon_hooks", None)
     if hooks is not None:
         return hooks
-    return RaonServingHooks(serving.model_config)
+    hooks = RaonServingHooks(serving.model_config)
+    serving._raon_hooks = hooks
+    return hooks
 
 
 def prepare_raon_tts_sampling_params(

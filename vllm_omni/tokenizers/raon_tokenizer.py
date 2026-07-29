@@ -10,6 +10,7 @@ import enum
 import json
 import re
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -214,13 +215,32 @@ def _mk_added_token_payload(token_id: int, content: str) -> dict[str, Any]:
 
 
 def _tokenizer_is_aligned(tokenizer: Any) -> bool:
+    token_ids: set[int] = set()
     for token in ALL_SPECIAL_TOKENS:
         try:
             encoded = tokenizer.encode(token.text, add_special_tokens=False)
+            if not isinstance(encoded, Sequence) or isinstance(encoded, (str, bytes)) or len(encoded) != 1:
+                return False
+            token_id = encoded[0]
         except Exception:
             return False
-        if encoded != [token.id]:
+        if isinstance(token_id, bool) or not isinstance(token_id, int):
             return False
+
+        convert_tokens_to_ids = getattr(tokenizer, "convert_tokens_to_ids", None)
+        if callable(convert_tokens_to_ids):
+            try:
+                converted_id = convert_tokens_to_ids(token.text)
+            except Exception:
+                return False
+            if isinstance(converted_id, bool) or not isinstance(converted_id, int):
+                return False
+            unk_token_id = getattr(tokenizer, "unk_token_id", None)
+            if converted_id == unk_token_id or converted_id != token_id:
+                return False
+        if token_id in token_ids:
+            return False
+        token_ids.add(token_id)
     return True
 
 
